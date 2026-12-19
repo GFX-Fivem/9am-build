@@ -6,7 +6,7 @@ import { readFile, writeFile } from "fs/promises";
 import path from "path";
 import chalk from "chalk";
 
-const AUTH_STATE_FILE = path.resolve(import.meta.dirname, "../auth-state.json");
+const AUTH_STATE_FILE = process.env.CFX_AUTH_STATE || path.resolve(import.meta.dirname, "../auth-state.json");
 const PORTAL_URL = "https://portal.cfx.re/assets/created-assets";
 
 async function ensureLoggedIn(page: Page): Promise<void> {

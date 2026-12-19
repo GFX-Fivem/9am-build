@@ -4,7 +4,7 @@ import path from "path";
 import chalk from "chalk";
 import { setupVirtualAuthenticator, loadCredential } from "./passkey.js";
 
-const AUTH_STATE_FILE = path.resolve(import.meta.dirname, "../auth-state.json");
+const AUTH_STATE_FILE = process.env.CFX_AUTH_STATE || path.resolve(import.meta.dirname, "../auth-state.json");
 const PORTAL_URL = "https://portal.cfx.re/assets/created-assets";
 
 async function authStateExists(): Promise<boolean> {
@@ -18,7 +18,7 @@ async function authStateExists(): Promise<boolean> {
 
 async function saveCookies(browser: Browser): Promise<void> {
   const cookies = await browser.defaultBrowserContext().cookies();
-  await writeFile(AUTH_STATE_FILE, JSON.stringify(cookies, null, 2), "utf-8");
+  await writeFile(AUTH_STATE_FILE, JSON.stringify(cookies, null, 2), { encoding: "utf-8", mode: 0o600 });
 }
 
 async function waitForPortalLoaded(page: import("puppeteer").Page, timeout = 30_000): Promise<void> {
@@ -117,6 +117,7 @@ const launchOptions = {
 // if we end up authenticated on the portal.
 async function completePortalSso(page: import("puppeteer").Page): Promise<boolean> {
   if (!page.url().includes("/login")) return true;
+  await page.waitForSelector("button", { timeout: 10_000 }).catch(() => undefined);
   const clicked = await page.evaluate(() => {
     const buttons = Array.from(document.querySelectorAll("button, a"));
     for (const b of buttons) {
@@ -151,6 +152,14 @@ export async function getAuthenticatedContext(): Promise<Browser> {
 
     await page.goto(PORTAL_URL, { waitUntil: "load" });
 
+    // The portal redirects to /login from its own script, some time after "load"
+    await page
+      .waitForFunction(
+        () => location.pathname.includes("/login") || document.body.innerText.includes("Created Assets"),
+        { timeout: 20_000 }
+      )
+      .catch(() => undefined);
+
     // If portal kicked us to /login, try forum-SSO click before giving up.
     // Forum cookies alone are enough for SSO if they're fresh.
     if (page.url().includes("/login")) {
@@ -158,7 +167,7 @@ export async function getAuthenticatedContext(): Promise<Browser> {
     }
 
     try {
-      await waitForPortalLoaded(page, 10_000);
+      await waitForPortalLoaded(page, 30_000);
       console.log(chalk.green("Existing session is valid.\n"));
       // Persist any new portal cookies the SSO step issued
       await saveCookies(browser);

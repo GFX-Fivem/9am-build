@@ -58,10 +58,19 @@ export async function getRegisteredCredentials(page: Page, authenticatorId: stri
 }
 
 export async function saveCredential(credential: SavedCredential): Promise<void> {
-  await writeFile(CREDENTIAL_FILE, JSON.stringify(credential, null, 2), "utf-8");
+  await writeFile(CREDENTIAL_FILE, JSON.stringify(credential, null, 2), { encoding: "utf-8", mode: 0o600 });
 }
 
 export async function loadCredential(): Promise<SavedCredential | null> {
+  // CI has no credential file; the same JSON arrives as a secret
+  if (process.env.CFX_PASSKEY) {
+    try {
+      return JSON.parse(process.env.CFX_PASSKEY);
+    } catch {
+      throw new Error("CFX_PASSKEY is not valid JSON. It must hold the full contents of passkey-credential.json.");
+    }
+  }
+
   try {
     await access(CREDENTIAL_FILE);
     const raw = await readFile(CREDENTIAL_FILE, "utf-8");

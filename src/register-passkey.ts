@@ -1,23 +1,71 @@
-import puppeteer, { type Browser } from "puppeteer";
+import puppeteer, { type Browser, type HTTPResponse, type Page } from "puppeteer";
 import chalk from "chalk";
-import { access, readFile, writeFile } from "fs/promises";
+import { readFile, writeFile } from "fs/promises";
 import path from "path";
-import { getAuthenticatedContext } from "./auth.js";
-import { setupVirtualAuthenticator, getRegisteredCredentials, saveCredential, loadCredential } from "./passkey.js";
+import { setupVirtualAuthenticator, getRegisteredCredentials, saveCredential } from "./passkey.js";
 
-const FORUM_SECURITY_URL = "https://forum.cfx.re/u/me/preferences/security";
-const FORUM_LOGIN_URL = "https://forum.cfx.re/login";
-const AUTH_STATE_FILE = path.resolve(import.meta.dirname, "../auth-state.json");
+const FORUM_URL = "https://forum.cfx.re";
+const AUTH_STATE_FILE = process.env.CFX_AUTH_STATE || path.resolve(import.meta.dirname, "../auth-state.json");
+const STEP_TIMEOUT_MS = 15 * 60_000;
 
-async function fileExists(p: string): Promise<boolean> {
-  try { await access(p); return true; } catch { return false; }
+async function restoreCookies(browser: Browser): Promise<void> {
+  try {
+    const cookies = JSON.parse(await readFile(AUTH_STATE_FILE, "utf-8"));
+    await browser.defaultBrowserContext().setCookie(...cookies);
+  } catch {
+    // No usable saved session: the operator logs in by hand instead
+  }
 }
 
-async function bootstrapManualLogin(): Promise<Browser> {
-  console.log(chalk.yellow("\nNo session cookies and no passkey on file."));
-  console.log(chalk.yellow("Launching a visible browser so you can log into the Cfx.re forum manually."));
-  console.log(chalk.yellow("(Set HEADLESS=false in your environment if you don't see a window.)\n"));
+async function isLoggedIn(page: Page, forumUrl: string): Promise<boolean> {
+  if (!page.url().startsWith(forumUrl)) return false;
+  // Fails while the page is navigating; the caller simply asks again
+  return page
+    .evaluate(async () => (await fetch("/session/current.json")).ok)
+    .catch(() => false);
+}
 
+async function waitForLogin(browser: Browser, forumUrl: string): Promise<Page> {
+  const deadline = Date.now() + STEP_TIMEOUT_MS;
+  while (Date.now() < deadline) {
+    if (!browser.connected) throw new Error("The browser was closed before the login finished.");
+    for (const page of await browser.pages()) {
+      if (await isLoggedIn(page, forumUrl)) return page;
+    }
+    await new Promise((r) => setTimeout(r, 1500));
+  }
+  throw new Error("Timed out waiting for the forum login.");
+}
+
+/** Resolves once the forum itself has accepted a new passkey. */
+function waitForRegistration(browser: Browser, page: Page): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(
+      () => reject(new Error("Timed out waiting for the passkey to be added.")),
+      STEP_TIMEOUT_MS
+    );
+    browser.once("disconnected", () => {
+      clearTimeout(timer);
+      reject(new Error("The browser was closed before the passkey was added."));
+    });
+    page.on("response", async (res: HTTPResponse) => {
+      if (res.request().method() !== "POST" || !/\/register_passkey(\.json)?$/.test(new URL(res.url()).pathname)) return;
+      const body = await res.json().catch(() => null);
+      if (res.ok() && !body?.error && !body?.errors) {
+        clearTimeout(timer);
+        resolve();
+        return;
+      }
+      const reason = body?.error ?? body?.errors?.join(", ") ?? `HTTP ${res.status()}`;
+      console.log(chalk.red(`The forum rejected the passkey: ${reason}. Try again in the browser.`));
+    });
+  });
+}
+
+export async function registerPasskey(forumUrl = FORUM_URL): Promise<void> {
+  console.log(chalk.bold("\n9am-build — Passkey Registration\n"));
+
+  // Always visible: the operator has to log in and click "Add passkey"
   const browser = await puppeteer.launch({
     headless: false,
     protocolTimeout: 120_000,
@@ -29,76 +77,39 @@ async function bootstrapManualLogin(): Promise<Browser> {
     ],
     defaultViewport: { width: 1280, height: 800 },
   });
-  const page = (await browser.pages())[0];
-  await page.goto(FORUM_LOGIN_URL, { waitUntil: "load" });
 
-  console.log(chalk.bold.cyan("════════════════════════════════════════"));
-  console.log(chalk.bold.cyan("  In the browser:"));
-  console.log(chalk.bold.cyan("  1. Log into the Cfx.re forum"));
-  console.log(chalk.bold.cyan("  2. Stay on any forum.cfx.re page once logged in"));
-  console.log(chalk.bold.cyan("  3. Come back here and press Enter"));
-  console.log(chalk.bold.cyan("════════════════════════════════════════\n"));
+  try {
+    await restoreCookies(browser);
+    const firstPage = (await browser.pages())[0];
+    await firstPage.goto(`${forumUrl}/login`, { waitUntil: "load" });
 
-  await new Promise<void>((resolve) => process.stdin.once("data", () => resolve()));
+    console.log(chalk.bold.cyan("1. If the browser asks, log into the Cfx.re forum. This continues on its own."));
+    const page = await waitForLogin(browser, forumUrl);
+    const cookies = await browser.defaultBrowserContext().cookies();
+    await writeFile(AUTH_STATE_FILE, JSON.stringify(cookies, null, 2), { encoding: "utf-8", mode: 0o600 });
+    console.log(chalk.green("   Logged in.\n"));
 
-  const cookies = await browser.defaultBrowserContext().cookies();
-  await writeFile(AUTH_STATE_FILE, JSON.stringify(cookies, null, 2), "utf-8");
-  console.log(chalk.green(`Saved ${cookies.length} cookies to auth-state.json.\n`));
+    // Added only after the login, so it cannot get in the way of the operator's own passkey
+    const authenticatorId = await setupVirtualAuthenticator(page);
+    const registered = waitForRegistration(browser, page);
+    // Handled by the await below; this only avoids an unhandled rejection if goto fails first
+    registered.catch(() => undefined);
 
-  return browser;
-}
+    await page.bringToFront();
+    // "/my/" redirects to the logged-in user's own page ("/u/me/" does not exist)
+    await page.goto(`${forumUrl}/my/preferences/security`, { waitUntil: "load" });
 
-export async function registerPasskey(): Promise<void> {
-  console.log(chalk.bold("\n9am-build — Passkey Registration\n"));
+    console.log(chalk.bold.cyan("2. In that same tab, click 'Add passkey' and confirm. This finishes on its own."));
+    await registered;
 
-  // 1. Get auth context. Bootstrap a headed manual login if neither cookies
-  //    nor a registered passkey credential exist (otherwise getAuthenticatedContext
-  //    fails with "Passkey login failed" before we ever reach the registration step).
-  console.log(chalk.gray("Logging into forum..."));
-  const hasCookies = await fileExists(AUTH_STATE_FILE);
-  const hasCredential = (await loadCredential()) !== null;
-  let browser: Browser;
-  if (!hasCookies && !hasCredential) {
-    browser = await bootstrapManualLogin();
-  } else {
-    browser = await getAuthenticatedContext();
+    const credentials = await getRegisteredCredentials(page, authenticatorId);
+    const credential = credentials.at(-1);
+    if (!credential) throw new Error("The forum accepted a passkey, but it was not created in this browser.");
+
+    await saveCredential(credential);
+    console.log(chalk.green(`\nPasskey registered successfully! (rpId: ${credential.rpId})`));
+    console.log(chalk.gray("Credential saved to passkey-credential.json.\n"));
+  } finally {
+    await browser.close().catch(() => undefined);
   }
-  const page = (await browser.pages())[0];
-
-  // 2. Create virtual authenticator (without loading credential)
-  const authenticatorId = await setupVirtualAuthenticator(page);
-
-  // 3. Navigate to forum security settings
-  await page.goto(FORUM_SECURITY_URL, { waitUntil: "networkidle2" });
-  await new Promise((r) => setTimeout(r, 2000));
-
-  console.log(chalk.bold.cyan("\n════════════════════════════════════════"));
-  console.log(chalk.bold.cyan("  In the browser:"));
-  console.log(chalk.bold.cyan("  1. Click 'Add passkey' button"));
-  console.log(chalk.bold.cyan("  2. Enter a passkey name and confirm"));
-  console.log(chalk.bold.cyan("  3. Come back here when done"));
-  console.log(chalk.bold.cyan("════════════════════════════════════════\n"));
-
-  // 4. Wait for user to add passkey
-  console.log(chalk.gray("Waiting for passkey registration... (press Enter to continue)"));
-  await new Promise<void>((resolve) => {
-    process.stdin.once("data", () => resolve());
-  });
-
-  // 5. Extract and save credential
-  const credentials = await getRegisteredCredentials(page, authenticatorId);
-
-  if (credentials.length === 0) {
-    console.log(chalk.red("No passkey credentials found. Registration may have failed."));
-    await browser.close();
-    process.exit(1);
-  }
-
-  const credential = credentials[credentials.length - 1];
-  await saveCredential(credential);
-
-  console.log(chalk.green(`\nPasskey registered successfully! (rpId: ${credential.rpId})`));
-  console.log(chalk.gray("Credential saved to passkey-credential.json.\n"));
-
-  await browser.close();
 }

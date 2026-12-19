@@ -1,13 +1,29 @@
 import path from "path";
-import { mkdir, rm } from "fs/promises";
+import { access, mkdir, rm } from "fs/promises";
 import chalk from "chalk";
-import { loadConfig } from "./config.js";
-import { buildVersions } from "./build.js";
+import { loadConfig, type UploadConfig } from "./config.js";
+import { buildVersions, type BuildResult } from "./build.js";
 import { getAuthenticatedContext } from "./auth.js";
 import { uploadAsset } from "./upload.js";
 
 interface DeployOptions {
   buildOnly?: boolean;
+  /** Upload the zips an earlier build left in .build/ instead of building again. */
+  uploadOnly?: boolean;
+}
+
+async function findBuiltZips(config: UploadConfig, outputDir: string): Promise<BuildResult> {
+  const zips: BuildResult = {};
+  if (config.versions.escrow) zips.escrowZip = path.join(outputDir, `${config.name}-escrow.zip`);
+  if (config.versions.open) zips.openZip = path.join(outputDir, `${config.name}-open.zip`);
+
+  for (const zip of [zips.escrowZip, zips.openZip]) {
+    if (!zip) continue;
+    await access(zip).catch(() => {
+      throw new Error(`Zip not found, run the build first: ${zip}`);
+    });
+  }
+  return zips;
 }
 
 export async function deployScript(scriptDir: string, options: DeployOptions = {}): Promise<void> {
@@ -30,8 +46,10 @@ export async function deployScript(scriptDir: string, options: DeployOptions = {
   await mkdir(outputDir, { recursive: true });
 
   // 3. Build
-  console.log(chalk.gray("Creating zip files..."));
-  const zips = await buildVersions(resolvedDir, config, outputDir);
+  console.log(chalk.gray(options.uploadOnly ? "Using existing zip files..." : "Creating zip files..."));
+  const zips = options.uploadOnly
+    ? await findBuiltZips(config, outputDir)
+    : await buildVersions(resolvedDir, config, outputDir);
 
   if (zips.escrowZip) {
     console.log(chalk.green(`Escrow zip: ${zips.escrowZip}`));
@@ -63,6 +81,11 @@ export async function deployScript(scriptDir: string, options: DeployOptions = {
     console.log(chalk.bold.green("All versions uploaded successfully!"));
     await context.close();
   } catch (err) {
+    // Nobody can look at or close a headless browser, so waiting on it would hang forever
+    if (process.env.HEADLESS !== "false") {
+      await context.close().catch(() => undefined);
+      throw err;
+    }
     console.log(chalk.red("Upload error — keeping browser open for inspection."));
     console.log(chalk.yellow("Process will exit when you close the browser."));
     // Wait until browser is closed

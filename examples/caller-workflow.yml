@@ -1,0 +1,22 @@
+# Copy to .github/workflows/portal.yml in a script repo that has an upload-config.json.
+name: Cfx.re Portal
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "What to run"
+        type: choice
+        options: [check-login, build, deploy]
+        default: check-login
+  # Uncomment once check-login passes. From then on every push goes live on the portal.
+  # push:
+  #   branches: [main]
+
+jobs:
+  portal:
+    uses: GFX-Fivem/9am-build/.github/workflows/deploy.yml@main
+    with:
+      mode: ${{ inputs.mode || 'deploy' }}
+    secrets:
+      DISCORD_DEPLOY_WEBHOOK: ${{ secrets.DISCORD_DEPLOY_WEBHOOK }}

@@ -5,7 +5,7 @@ import { readFile, writeFile } from "fs/promises";
 import path from "path";
 import chalk from "chalk";
 
-const AUTH_STATE_FILE = path.resolve(import.meta.dirname, "../auth-state.json");
+const AUTH_STATE_FILE = process.env.CFX_AUTH_STATE || path.resolve(import.meta.dirname, "../auth-state.json");
 const OUTPUT = path.resolve(import.meta.dirname, "../portal-explore.json");
 
 export async function exploreCreateFlow(): Promise<void> {

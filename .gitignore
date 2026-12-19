@@ -27,6 +27,7 @@ Thumbs.db
 
 # Bun
 *.lockb
+# bun.lock is committed: CI installs exactly these versions
 
 # Claude Code
 .claude/

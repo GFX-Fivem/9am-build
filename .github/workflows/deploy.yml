@@ -1,0 +1,94 @@
+# Called from each script repo (see examples/caller-workflow.yml). It runs in the
+# caller's own context, so the logs of private scripts stay private.
+#
+# The job needs a self-hosted runner labelled "cfx-portal": Cfx.re blocks logins from
+# unknown devices, so it must run on a computer that already has a saved session.
+name: Deploy to Cfx.re Portal
+
+on:
+  workflow_call:
+    inputs:
+      mode:
+        description: "deploy (build + upload), build (zips only) or check-login"
+        type: string
+        default: deploy
+    secrets:
+      DISCORD_DEPLOY_WEBHOOK:
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cfx-portal-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  portal:
+    runs-on: [self-hosted, macOS, cfx-portal]
+    timeout-minutes: 20
+    env:
+      # Uses the computer's own Chrome, so Puppeteer need not download one
+      PUPPETEER_SKIP_DOWNLOAD: "true"
+      PUPPETEER_EXECUTABLE_PATH: /Applications/Google Chrome.app/Contents/MacOS/Google Chrome
+    steps:
+      - name: Check mode
+        env:
+          MODE: ${{ inputs.mode }}
+        run: |
+          case "$MODE" in
+            deploy|build|check-login) ;;
+            *) echo "::error::Unknown mode: $MODE"; exit 1 ;;
+          esac
+
+      - name: Locate the saved Cfx.re session
+        run: echo "CFX_AUTH_STATE=$HOME/.9am-build/auth-state.json" >> "$GITHUB_ENV"
+
+      - name: Check out the script
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: resource
+          persist-credentials: false
+
+      # Without git-lfs, large files would be zipped as small pointer files
+      - name: Refuse Git LFS repos
+        run: |
+          if grep -qs 'filter=lfs' resource/.gitattributes; then
+            echo "::error::This repo uses Git LFS, which this workflow does not support."
+            exit 1
+          fi
+
+      - name: Check out 9am-build
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: GFX-Fivem/9am-build
+          ref: main
+          path: tool
+          persist-credentials: false
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.5.0
+
+      - name: Install 9am-build
+        working-directory: tool
+        run: bun install --frozen-lockfile
+
+      - name: Test portal login
+        if: inputs.mode == 'check-login'
+        working-directory: tool
+        run: bun src/index.ts check-login
+
+      - name: Build zips
+        if: inputs.mode != 'check-login'
+        working-directory: tool
+        run: bun src/index.ts build "$GITHUB_WORKSPACE/resource"
+
+      - name: Upload to the portal
+        if: inputs.mode == 'deploy'
+        working-directory: tool
+        env:
+          DISCORD_DEPLOY_WEBHOOK: ${{ secrets.DISCORD_DEPLOY_WEBHOOK }}
+          COMMIT_MESSAGE: ${{ github.event.head_commit.message }}
+          COMPARE_URL: ${{ github.event.compare }}
+        run: bun src/index.ts upload "$GITHUB_WORKSPACE/resource"

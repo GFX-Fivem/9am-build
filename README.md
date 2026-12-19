@@ -172,6 +172,31 @@ You can define one or both versions. Each gets its own zip and asset upload.
 | `bun run register-passkey` | One-time passkey registration |
 | `bun src/index.ts debug <name> <commit>` | Test changelog generation for a commit |
 
+## GitHub Actions (no webhook server)
+
+`.github/workflows/deploy.yml` is a reusable workflow that builds and uploads a script from its own repo. It runs on a self-hosted macOS runner, because Cfx.re blocks logins from unknown devices and GitHub's own machines are new every time.
+
+On the computer that will do the uploads:
+
+1. Save a Cfx.re session where the workflow looks for it:
+
+   ```bash
+   mkdir -p ~/.9am-build && CFX_AUTH_STATE=~/.9am-build/auth-state.json bun run login
+   ```
+
+   Repeat this if a job reports that the login failed.
+2. Add a [self-hosted runner](https://docs.github.com/actions/hosting-your-own-runners) with the label `cfx-portal` to the script's repo and install it as a service.
+
+In the script's repo:
+
+3. Copy `examples/caller-workflow.yml` to `.github/workflows/portal.yml`.
+4. In the **Actions** tab, run it with `check-login`. This uploads nothing.
+5. When that passes, uncomment the `push` trigger and delete the repo's old webhook, otherwise each push is uploaded twice.
+
+Optional: `gh secret set DISCORD_DEPLOY_WEBHOOK --repo OWNER/REPO` sends a Discord message after each upload.
+
+Anyone who can push to a repo with this runner can run code on that computer. Only add it to private repos, and never to this public one.
+
 ## Webhook Mode (CI/CD)
 
 Automate deployments on every push. The server receives GitHub webhooks, builds, uploads, and posts a changelog to Discord.

@@ -16,6 +16,56 @@ async function waitForPortalLoaded(page: import("puppeteer").Page, timeout = 30_
   throw new Error(`Portal failed to load (timeout), last URL: ${page.url()}`);
 }
 
+/** Ticks the asset's checkbox, going through the list page by page (the portal shows 25 per page). */
+export async function selectAsset(page: import("puppeteer").Page, assetId: number): Promise<void> {
+  const MAX_PAGES = 40;
+  for (let pageNum = 1; pageNum <= MAX_PAGES; pageNum++) {
+    await page.goto(`${PORTAL_URL}?page=${pageNum}&sort=asset.id&direction=desc`, { waitUntil: "load", timeout: 30_000 });
+    const hasRows = await page
+      // Empty placeholder rows come first, so wait for a row that starts with an ID
+      .waitForFunction(
+        () => Array.from(document.querySelectorAll("tr")).some((row) => /^\d+\s/.test(row.innerText.trim())),
+        { timeout: 20_000 }
+      )
+      .then(() => true, () => false);
+    if (!hasRows) break;
+
+    const clicked = await page.evaluate((id) => {
+      for (const row of Array.from(document.querySelectorAll("tr"))) {
+        // The ID is the first text in the row; a name could contain the same digits
+        if (row.innerText.trim().split(/\s+/)[0] !== String(id)) continue;
+        const checkbox = row.querySelector('[role="checkbox"]') as HTMLElement | null;
+        checkbox?.click();
+        return checkbox !== null;
+      }
+      return false;
+    }, assetId);
+    if (clicked) return;
+  }
+  throw new Error(`Asset ID ${assetId} not found on portal.`);
+}
+
+/** Opens the "New Asset Version" dialog and returns its text. */
+async function openVersionForm(page: import("puppeteer").Page, assetId: number): Promise<string> {
+  const url = new URL(page.url());
+  url.searchParams.set("id", String(assetId));
+  url.searchParams.set("modal", "reupload");
+  await page.goto(url.href, { waitUntil: "load", timeout: 30_000 });
+
+  // The cookie notice is a dialog too, so look for this one by its title
+  const text = await page.waitForFunction(
+    () => {
+      const dialog = Array.from(document.querySelectorAll<HTMLElement>('[role="dialog"]')).find((d) =>
+        d.innerText.includes("New Asset Version")
+      );
+      const ready = dialog && (dialog.querySelector('input[type="file"]') || dialog.innerText.includes("maximum of"));
+      return ready ? dialog.innerText : false;
+    },
+    { timeout: 20_000 }
+  );
+  return String(await text.jsonValue());
+}
+
 export async function uploadAsset(browser: Browser, assetId: number, zipPath: string, label: string): Promise<void> {
   const page = await browser.newPage();
 
@@ -32,83 +82,18 @@ export async function uploadAsset(browser: Browser, assetId: number, zipPath: st
       throw new Error(`Portal page failed to load (${label}): ${url}`);
     }
 
-    await new Promise((r) => setTimeout(r, 3000));
+    await selectAsset(page, assetId);
 
-    // Find row by asset ID, click checkbox, then RE-UPLOAD
-    const found = await page.evaluate((id) => {
-      const rows = document.querySelectorAll("tr");
-      for (const r of rows) {
-        if (r.textContent?.includes(String(id))) {
-          const cb = r.querySelector('[role="checkbox"]') as HTMLElement | null;
-          if (cb) cb.click();
-          return true;
-        }
-      }
-      return false;
-    }, assetId);
-
-    if (!found) {
-      throw new Error(`Asset ID ${assetId} not found on portal.`);
+    const form = await openVersionForm(page, assetId);
+    if (form.includes("maximum of")) {
+      throw new Error(
+        `Asset ${assetId} already has the most versions the portal allows. Delete an old one on the portal, then run this again.`
+      );
     }
 
-    await new Promise((r) => setTimeout(r, 500));
-
-    // Click RE-UPLOAD button
-    await page.evaluate(() => {
-      const buttons = document.querySelectorAll("button");
-      for (const b of buttons) {
-        if (b.textContent?.includes("RE-UPLOAD") && !b.hasAttribute("disabled")) {
-          b.click();
-          break;
-        }
-      }
-    });
-
-    // Wait for "Update an asset" modal to appear
-    await page.waitForSelector("dialog, [role='dialog']", { visible: true, timeout: 10_000 });
-
-    // Find file input in modal and upload file
-    const fileInput = await page.$('dialog input[type="file"], [role="dialog"] input[type="file"]');
-    if (!fileInput) {
-      // File input may be hidden, click Choose File and catch file chooser
-      const [fileChooser] = await Promise.all([
-        page.waitForFileChooser({ timeout: 10_000 }),
-        page.evaluate(() => {
-          const dialog = document.querySelector('dialog, [role="dialog"]');
-          const buttons = dialog?.querySelectorAll("button") ?? [];
-          for (const b of buttons) {
-            if (b.textContent?.includes("Choose File")) {
-              b.click();
-              break;
-            }
-          }
-        }),
-      ]);
-      await fileChooser.accept([path.resolve(zipPath)]);
-    } else {
-      await fileInput.uploadFile(path.resolve(zipPath));
-    }
-
-    console.log(chalk.blue(`[${label}] File selected, waiting for upload...`));
-
-    // Click "Upload File" button
-    await new Promise((r) => setTimeout(r, 1000));
-
-    await page.evaluate(() => {
-      const dialog = document.querySelector('dialog, [role="dialog"]');
-      const buttons = dialog?.querySelectorAll("button") ?? [];
-      for (const b of buttons) {
-        if (b.textContent?.includes("Upload File") && !b.hasAttribute("disabled")) {
-          b.click();
-          break;
-        }
-      }
-    });
-
-    // Wait for upload to complete (modal closes)
-    await page.waitForSelector("dialog, [role='dialog']", { hidden: true, timeout: 120_000 });
-
-    console.log(chalk.green(`[${label}] Asset ${assetId} uploaded successfully!\n`));
+    // The portal replaced its one-step "RE-UPLOAD" dialog with a version form. Stop here
+    // instead of reporting an upload that did not happen.
+    throw new Error(`The portal's new version form is not supported yet, so ${path.basename(zipPath)} was not uploaded.`);
   } catch (err) {
     // Keep page open on error for inspection
     throw err;

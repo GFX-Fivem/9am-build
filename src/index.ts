@@ -1,12 +1,32 @@
 import chalk from "chalk";
 import { cloneOrPull, getRepoDir, getGitDiff } from "./git.js";
 import { deployScript } from "./deploy.js";
+import { getAuthenticatedContext } from "./auth.js";
 import { startServer, loadReposConfig } from "./server.js";
 import { registerPasskey } from "./register-passkey.js";
 import { loginAndSaveCookies } from "./login.js";
 import { listAssets } from "./list-assets.js";
 import { generateChangelog } from "./changelog.js";
-import { sendDiscordChangelog } from "./discord.js";
+import { sendDiscordChangelog, sendDiscordDeployPing } from "./discord.js";
+
+/** In GitHub Actions, reports the upload to Discord the way the webhook server does. */
+async function pingFromActions(): Promise<void> {
+  const { GITHUB_ACTIONS, GITHUB_REPOSITORY, GITHUB_SHA, GITHUB_REF_NAME, COMMIT_MESSAGE, COMPARE_URL } = process.env;
+  if (!GITHUB_ACTIONS || !GITHUB_REPOSITORY) return;
+
+  try {
+    await sendDiscordDeployPing({
+      repoName: GITHUB_REPOSITORY.split("/").pop() ?? GITHUB_REPOSITORY,
+      commitSha: GITHUB_SHA ?? "",
+      commitMessage: COMMIT_MESSAGE || "(manual run)",
+      branch: GITHUB_REF_NAME ?? "",
+      compareUrl: COMPARE_URL || undefined,
+    });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    console.error(chalk.yellow(`[Discord] Ping failed (non-fatal): ${message}`));
+  }
+}
 
 async function main() {
   const command = process.argv[2];
@@ -15,6 +35,8 @@ async function main() {
     console.error(chalk.red("Usage:"));
     console.error(chalk.red("  bun run deploy <script-name>    Build + upload"));
     console.error(chalk.red("  bun run build <script-name>     Build only (no upload)"));
+    console.error(chalk.red("  bun src/index.ts upload <path>  Upload zips from an earlier build"));
+    console.error(chalk.red("  bun src/index.ts check-login    Test the portal login (uploads nothing)"));
     console.error(chalk.red("  bun run server                  Start webhook server"));
     console.error(chalk.red("  bun run login                   Save Cfx.re forum cookies (no passkey)"));
     console.error(chalk.red("  bun run register-passkey        Register forum passkey (optional)"));
@@ -31,6 +53,26 @@ async function main() {
   // Cookies-only login (no passkey)
   if (command === "login") {
     await loginAndSaveCookies();
+    return;
+  }
+
+  // Portal login test: changes nothing on the portal
+  if (command === "check-login") {
+    const browser = await getAuthenticatedContext();
+    await browser.close();
+    console.log(chalk.bold.green("Portal login works."));
+    return;
+  }
+
+  // Upload-only mode, so CI can build without the portal credential in reach
+  if (command === "upload") {
+    const dir = process.argv[3];
+    if (!dir) {
+      console.error(chalk.red("Usage: bun src/index.ts upload <path>"));
+      process.exit(1);
+    }
+    await deployScript(dir, { uploadOnly: true });
+    await pingFromActions();
     return;
   }
 
