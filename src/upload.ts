@@ -104,15 +104,15 @@ async function clickDialogButton(page: Page, label: string): Promise<void> {
 /** The zip can hold several manifests; the portal preselects the first version it finds. */
 async function selectVersion(page: Page, version: string): Promise<void> {
   const menu = '[role="dialog"] button[aria-haspopup="menu"]';
+  // While it reads the zip, the form already says "Version is required", so only time can tell
   const detected = await page
     .waitForFunction((selector) => {
       const button = document.querySelector<HTMLButtonElement>(selector);
-      if (button?.closest<HTMLElement>('[role="dialog"]')?.innerText.includes("Version is required")) return "none";
       return button && !button.disabled ? button.innerText.trim() : false;
     }, { timeout: 60_000 }, menu)
     .then(async (handle) => String(await handle.jsonValue()), () => null);
 
-  if (detected === null || detected === "none") {
+  if (detected === null) {
     throw new Error(`The portal found no version in the zip. The form says: ${await dialogText(page)}`);
   }
   if (detected === version) return;
