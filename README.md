@@ -193,6 +193,13 @@ In the script's repo:
 4. In the **Actions** tab, run it with `check-login`. This uploads nothing.
 5. When that passes, uncomment the `push` trigger and delete the repo's old webhook, otherwise each push is uploaded twice.
 
+How a push becomes a release:
+
+- The version comes from `version '...'` in `fxmanifest.lua`. If that version is already on the portal, the job uploads nothing and shows a warning, so raise it to release.
+- Scripts without a version get a date version such as `2026.8.5.124916` on every push.
+- Release notes are the commit subjects since the last upload, without `ci:` commits.
+- The portal keeps at most 5 versions per asset. When it is full, the job permanently deletes the oldest one, after the new zip is built and just before uploading it.
+
 Optional: `gh secret set DISCORD_DEPLOY_WEBHOOK --repo OWNER/REPO` sends a Discord message after each upload.
 
 Anyone who can push to a repo with this runner can run code on that computer. Only add it to private repos, and never to this public one.

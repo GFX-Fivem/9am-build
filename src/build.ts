@@ -6,6 +6,7 @@ import { createWriteStream } from "fs";
 import { glob } from "glob";
 import chalk from "chalk";
 import type { UploadConfig } from "./config.js";
+import { readManifestVersion } from "./version.js";
 
 export interface BuildResult {
   escrowZip?: string;
@@ -78,6 +79,13 @@ async function appendEscrowIgnore(fxmanifestPath: string, patterns: string[]): P
   await writeFile(fxmanifestPath, content + block, "utf-8");
 }
 
+/** The portal refuses zips whose manifest has no version. */
+async function ensureVersion(fxmanifestPath: string, version: string): Promise<void> {
+  const content = await readFile(fxmanifestPath, "utf-8");
+  if (readManifestVersion(content) !== null) return;
+  await writeFile(fxmanifestPath, `${content}\n\nversion '${version}'\n`, "utf-8");
+}
+
 async function createZip(sourceDir: string, outputPath: string): Promise<void> {
   return new Promise((resolve, reject) => {
     const output = createWriteStream(outputPath);
@@ -92,7 +100,7 @@ async function createZip(sourceDir: string, outputPath: string): Promise<void> {
   });
 }
 
-export async function buildVersions(scriptDir: string, config: UploadConfig, outputDir: string): Promise<BuildResult> {
+export async function buildVersions(scriptDir: string, config: UploadConfig, outputDir: string, version: string): Promise<BuildResult> {
   const result: BuildResult = {};
   const resolvedScriptDir = path.resolve(scriptDir);
 
@@ -120,6 +128,7 @@ export async function buildVersions(scriptDir: string, config: UploadConfig, out
       }
 
       const fxPath = path.join(tempDir, "fxmanifest.lua");
+      await ensureVersion(fxPath, version);
       await appendEscrowIgnore(fxPath, config.versions.escrow.escrowIgnore!);
 
       const zipPath = path.join(outputDir, `${config.name}-escrow.zip`);
@@ -153,6 +162,7 @@ export async function buildVersions(scriptDir: string, config: UploadConfig, out
         .filter((f) => f !== "fxmanifest.lua");
       // Always include fxmanifest.lua first so the manifest itself stays open
       const finalList = ["fxmanifest.lua", ...explicitList.sort()];
+      await ensureVersion(fxPath, version);
       await appendEscrowIgnore(fxPath, finalList);
 
       const zipPath = path.join(outputDir, `${config.name}-open.zip`);

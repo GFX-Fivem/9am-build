@@ -50,3 +50,20 @@ export async function cloneOrPull(
 
   return repoDir;
 }
+
+/** Commit subjects since the last upload, oldest first, for the portal's release notes. */
+export function getReleaseNotes(repoDir: string, since?: string): string {
+  const range = since ? [`--since=${since}`] : ["-1"];
+  const log = Bun.spawnSync(["git", "log", "--no-merges", "--reverse", "--pretty=format:%s", ...range], {
+    cwd: repoDir,
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  if (log.exitCode !== 0) return "";
+
+  const subjects = log.stdout
+    .toString()
+    .split("\n")
+    // Build setup is of no interest to customers
+    .filter((subject) => subject && !/^ci(\(.+\))?!?:/.test(subject));
+  return subjects.slice(-30).map((subject) => `• ${subject}`).join("\n");
+}

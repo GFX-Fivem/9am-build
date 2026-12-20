@@ -48,6 +48,8 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: resource
+          # Release notes list the commits since the last upload
+          fetch-depth: 0
           persist-credentials: false
 
       # Without git-lfs, large files would be zipped as small pointer files
@@ -80,15 +82,15 @@ jobs:
         run: bun src/index.ts check-login
 
       - name: Build zips
-        if: inputs.mode != 'check-login'
+        if: inputs.mode == 'build'
         working-directory: tool
         run: bun src/index.ts build "$GITHUB_WORKSPACE/resource"
 
-      - name: Upload to the portal
+      - name: Build and upload to the portal
         if: inputs.mode == 'deploy'
         working-directory: tool
         env:
           DISCORD_DEPLOY_WEBHOOK: ${{ secrets.DISCORD_DEPLOY_WEBHOOK }}
           COMMIT_MESSAGE: ${{ github.event.head_commit.message }}
           COMPARE_URL: ${{ github.event.compare }}
-        run: bun src/index.ts upload "$GITHUB_WORKSPACE/resource"
+        run: bun src/index.ts "$GITHUB_WORKSPACE/resource"

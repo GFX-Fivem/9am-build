@@ -35,7 +35,6 @@ async function main() {
     console.error(chalk.red("Usage:"));
     console.error(chalk.red("  bun run deploy <script-name>    Build + upload"));
     console.error(chalk.red("  bun run build <script-name>     Build only (no upload)"));
-    console.error(chalk.red("  bun src/index.ts upload <path>  Upload zips from an earlier build"));
     console.error(chalk.red("  bun src/index.ts check-login    Test the portal login (uploads nothing)"));
     console.error(chalk.red("  bun run server                  Start webhook server"));
     console.error(chalk.red("  bun run login                   Save Cfx.re forum cookies (no passkey)"));
@@ -61,18 +60,6 @@ async function main() {
     const browser = await getAuthenticatedContext();
     await browser.close();
     console.log(chalk.bold.green("Portal login works."));
-    return;
-  }
-
-  // Upload-only mode, so CI can build without the portal credential in reach
-  if (command === "upload") {
-    const dir = process.argv[3];
-    if (!dir) {
-      console.error(chalk.red("Usage: bun src/index.ts upload <path>"));
-      process.exit(1);
-    }
-    await deployScript(dir, { uploadOnly: true });
-    await pingFromActions();
     return;
   }
 
@@ -178,7 +165,8 @@ async function main() {
 
   if (!repo) {
     console.log(chalk.yellow(`[${scriptName}] Not found in repos.json, trying as direct path...`));
-    await deployScript(scriptName, { buildOnly });
+    const uploaded = await deployScript(scriptName, { buildOnly });
+    if (uploaded) await pingFromActions();
     return;
   }
 

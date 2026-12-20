@@ -1,97 +1,197 @@
-import type { Browser } from "puppeteer";
+import type { Browser, Page } from "puppeteer";
 import path from "path";
 import chalk from "chalk";
 
 const PORTAL_URL = "https://portal.cfx.re/assets/created-assets";
+const API_URL = "https://portal-api.cfx.re/v1/assets";
 
-async function waitForPortalLoaded(page: import("puppeteer").Page, timeout = 30_000): Promise<void> {
-  const deadline = Date.now() + timeout;
-  while (Date.now() < deadline) {
-    const hasCreatedAssets = await page.evaluate(() =>
-      document.body.innerText.includes("Created Assets")
-    ).catch(() => false);
-    if (hasCreatedAssets) return;
-    await new Promise((r) => setTimeout(r, 500));
-  }
-  throw new Error(`Portal failed to load (timeout), last URL: ${page.url()}`);
+/** The portal refuses another version once an asset has this many. */
+const MAX_VERSIONS = 5;
+
+const REJECTED_STATES = ["invalid", "failed_review"];
+
+export interface AssetVersion {
+  id: number;
+  version: string;
+  state: string;
+  created_at: string;
 }
 
-/** Returns the asset's name, going through the list page by page (the portal shows 25 per page). */
-export async function findAsset(page: import("puppeteer").Page, assetId: number): Promise<string> {
-  const MAX_PAGES = 40;
-  for (let pageNum = 1; pageNum <= MAX_PAGES; pageNum++) {
-    await page.goto(`${PORTAL_URL}?page=${pageNum}&sort=asset.id&direction=desc`, { waitUntil: "load", timeout: 30_000 });
-    const hasRows = await page
-      // Empty placeholder rows come first, so wait for a row that starts with an ID
-      .waitForFunction(
-        () => Array.from(document.querySelectorAll("tr")).some((row) => /^\d+\s/.test(row.innerText.trim())),
-        { timeout: 20_000 }
-      )
-      .then(() => true, () => false);
-    if (!hasRows) break;
-
-    const name = await page.evaluate((id) => {
-      // The ID is its own column; a name could contain the same digits
-      const row = Array.from(document.querySelectorAll("tr")).find((r) => r.cells[1]?.innerText.trim() === String(id));
-      return row ? row.cells[2]?.innerText.trim() ?? "" : null;
-    }, assetId);
-    if (name !== null) return name;
-  }
-  throw new Error(`Asset ID ${assetId} not found on portal.`);
+export interface PortalAsset {
+  id: number;
+  name: string;
+  versions: AssetVersion[];
 }
 
-/** Opens the "New Asset Version" dialog and returns its text. */
-async function openVersionForm(page: import("puppeteer").Page, assetId: number, name: string): Promise<string> {
-  const url = new URL(page.url());
-  url.searchParams.set("id", String(assetId));
-  url.searchParams.set("name", name);
+export async function openPortal(browser: Browser): Promise<Page> {
+  const page = await browser.newPage();
+  await page.goto(PORTAL_URL, { waitUntil: "load", timeout: 30_000 });
+  return page;
+}
+
+export async function getAsset(page: Page, assetId: number): Promise<PortalAsset> {
+  const { status, body } = await page.evaluate(async (url) => {
+    const res = await fetch(url, { credentials: "include" });
+    return { status: res.status, body: await res.text() };
+  }, `${API_URL}/${assetId}`);
+
+  if (status === 404) throw new Error(`Asset ID ${assetId} not found on portal.`);
+  if (status !== 200) throw new Error(`The portal answered HTTP ${status} for asset ${assetId}.`);
+
+  const asset = JSON.parse(body);
+  return { id: asset.id, name: asset.name, versions: asset.versions ?? [] };
+}
+
+/**
+ * Permanently deletes the oldest version if the asset is full. Call it only once the
+ * new zip is ready, so that a failed build never costs a version.
+ */
+export async function makeRoom(page: Page, assetId: number, label: string): Promise<void> {
+  const { name, versions } = await getAsset(page, assetId);
+  if (versions.length < MAX_VERSIONS) return;
+
+  const oldest = versions.reduce((a, b) => (Date.parse(b.created_at) < Date.parse(a.created_at) ? b : a));
+  console.log(chalk.yellow(`[${label}] "${name}" is full, deleting its oldest version ${oldest.version} (${oldest.created_at})...`));
+
+  const status = await page.evaluate(
+    async (url) => (await fetch(url, { method: "DELETE", credentials: "include" })).status,
+    `${API_URL}/${assetId}/versions/${oldest.id}`
+  );
+  if (status < 200 || status > 299) {
+    throw new Error(`The portal did not delete ${oldest.version} of asset ${assetId} (HTTP ${status}). Nothing was uploaded to it.`);
+  }
+
+  const left = (await getAsset(page, assetId)).versions;
+  if (left.some((v) => v.id === oldest.id)) {
+    throw new Error(`${oldest.version} of asset ${assetId} is still there after deleting it. Nothing was uploaded to it.`);
+  }
+}
+
+/** Text of the "New Asset Version" dialog, or null once it is closed. */
+function dialogText(page: Page): Promise<string | null> {
+  return page.evaluate(() => {
+    // The cookie notice is a dialog too, so look for this one by its title
+    const dialog = Array.from(document.querySelectorAll<HTMLElement>('[role="dialog"]')).find((d) =>
+      d.innerText.includes("New Asset Version")
+    );
+    return dialog ? dialog.innerText.replace(/\s+/g, " ").trim() : null;
+  });
+}
+
+async function clickDialogButton(page: Page, label: string): Promise<void> {
+  const clicked = await page
+    .waitForFunction(
+      (text) => {
+        const dialog = Array.from(document.querySelectorAll<HTMLElement>('[role="dialog"]')).find((d) =>
+          d.innerText.includes("New Asset Version")
+        );
+        const button = Array.from(dialog?.querySelectorAll("button") ?? []).find(
+          (b) => b.textContent?.trim() === text && !b.disabled
+        );
+        button?.click();
+        return Boolean(button);
+      },
+      { timeout: 30_000 },
+      label
+    )
+    .then(() => true, () => false);
+
+  if (!clicked) {
+    throw new Error(`The portal's "${label}" button did not become available. The form says: ${await dialogText(page)}`);
+  }
+}
+
+/** The zip can hold several manifests; the portal preselects the first version it finds. */
+async function selectVersion(page: Page, version: string): Promise<void> {
+  const menu = '[role="dialog"] button[aria-haspopup="menu"]';
+  const detected = await page
+    .waitForFunction((selector) => {
+      const button = document.querySelector<HTMLButtonElement>(selector);
+      if (button?.closest<HTMLElement>('[role="dialog"]')?.innerText.includes("Version is required")) return "none";
+      return button && !button.disabled ? button.innerText.trim() : false;
+    }, { timeout: 60_000 }, menu)
+    .then(async (handle) => String(await handle.jsonValue()), () => null);
+
+  if (detected === null || detected === "none") {
+    throw new Error(`The portal found no version in the zip. The form says: ${await dialogText(page)}`);
+  }
+  if (detected === version) return;
+
+  await page.click(menu);
+  const picked = await page
+    .waitForFunction((wanted) => {
+      const item = Array.from(document.querySelectorAll<HTMLElement>('[role^="menuitem"]')).find(
+        (i) => i.innerText.trim() === wanted
+      );
+      item?.click();
+      return Boolean(item);
+    }, { timeout: 10_000 }, version)
+    .then(() => true, () => false);
+  if (!picked) throw new Error(`The portal read version "${detected}" from the zip instead of "${version}".`);
+}
+
+export async function uploadVersion(
+  page: Page,
+  asset: PortalAsset,
+  zipPath: string,
+  version: string,
+  releaseNotes: string,
+  label: string
+): Promise<void> {
+  console.log(chalk.blue(`[${label}] Uploading ${version} to "${asset.name}" (${asset.id})...`));
+
+  const url = new URL(PORTAL_URL);
+  url.searchParams.set("id", String(asset.id));
+  url.searchParams.set("name", asset.name);
   url.searchParams.set("modal", "reupload");
   await page.goto(url.href, { waitUntil: "load", timeout: 30_000 });
 
-  // The cookie notice is a dialog too, so look for this one by its title
-  const text = await page.waitForFunction(
-    () => {
-      const dialog = Array.from(document.querySelectorAll<HTMLElement>('[role="dialog"]')).find((d) =>
-        d.innerText.includes("New Asset Version")
-      );
-      const ready = dialog && (dialog.querySelector('input[type="file"]') || dialog.innerText.includes("maximum of"));
-      return ready ? dialog.innerText : false;
-    },
-    { timeout: 20_000 }
-  );
-  return String(await text.jsonValue());
+  const input = await page
+    .waitForSelector('[role="dialog"] input[type="file"]', { timeout: 30_000 })
+    .catch(() => null);
+  if (!input) throw new Error(`The portal's upload form did not open. It says: ${await dialogText(page)}`);
+  await (input as import("puppeteer").ElementHandle<HTMLInputElement>).uploadFile(path.resolve(zipPath));
+
+  await selectVersion(page, version);
+  await clickDialogButton(page, "Next");
+
+  await page.locator('[role="dialog"] textarea').fill(releaseNotes);
+  await clickDialogButton(page, "Upload File");
+
+  await waitForUpload(page);
+  await waitUntilActive(page, asset.id, version, label);
 }
 
-export async function uploadAsset(browser: Browser, assetId: number, zipPath: string, label: string): Promise<void> {
-  const page = await browser.newPage();
-
-  try {
-    console.log(chalk.blue(`[${label}] Starting upload for asset ${assetId}...`));
-
-    await page.goto(PORTAL_URL, { waitUntil: "load", timeout: 30_000 });
-
-    try {
-      await waitForPortalLoaded(page, 30_000);
-    } catch {
-      await page.screenshot({ path: `/tmp/debug-upload-${label}-${Date.now()}.png`, fullPage: true });
-      const url = page.url();
-      throw new Error(`Portal page failed to load (${label}): ${url}`);
-    }
-
-    const name = await findAsset(page, assetId);
-
-    const form = await openVersionForm(page, assetId, name);
-    if (form.includes("maximum of")) {
-      throw new Error(
-        `Asset ${assetId} already has the most versions the portal allows. Delete an old one on the portal, then run this again.`
-      );
-    }
-
-    // The portal replaced its one-step "RE-UPLOAD" dialog with a version form. Stop here
-    // instead of reporting an upload that did not happen.
-    throw new Error(`The portal's new version form is not supported yet, so ${path.basename(zipPath)} was not uploaded.`);
-  } catch (err) {
-    // Keep page open on error for inspection
-    throw err;
+/** The form turns into a success message once the portal has accepted every part of the file. */
+async function waitForUpload(page: Page): Promise<void> {
+  // Asks again and again: Puppeteer aborts any single wait after its protocolTimeout (2 minutes)
+  const deadline = Date.now() + 15 * 60_000;
+  let text: string | null = null;
+  while (Date.now() < deadline) {
+    text = await dialogText(page);
+    if (text?.includes("uploaded successfully")) return;
+    if (text === null) throw new Error("The upload form closed before the portal confirmed the upload.");
+    const error = text.match(/(Failed to upload|Version "[^"]*" already exists|This asset has reached the maximum).*?(?= BACK | CANCEL |$)/i);
+    if (error) throw new Error(`The portal refused the upload: ${error[0]}`);
+    await new Promise((r) => setTimeout(r, 500));
   }
+  throw new Error(`The upload did not finish within 15 minutes. The form says: ${text}`);
+}
+
+/** The portal checks the file after the upload, so the success message is not proof yet. */
+async function waitUntilActive(page: Page, assetId: number, version: string, label: string): Promise<void> {
+  const deadline = Date.now() + 5 * 60_000;
+  let state = "missing";
+  while (Date.now() < deadline) {
+    state = (await getAsset(page, assetId)).versions.find((v) => v.version === version)?.state ?? "missing";
+    if (state === "active") {
+      console.log(chalk.green(`[${label}] ${version} is active on asset ${assetId}.\n`));
+      return;
+    }
+    if (REJECTED_STATES.includes(state)) {
+      throw new Error(`The portal rejected ${version} of asset ${assetId} (${state}).`);
+    }
+    await new Promise((r) => setTimeout(r, 3000));
+  }
+  throw new Error(`${version} of asset ${assetId} was sent, but after 5 minutes its state is still "${state}".`);
 }
