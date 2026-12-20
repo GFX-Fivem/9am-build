@@ -130,6 +130,19 @@ async function selectVersion(page: Page, version: string): Promise<void> {
   if (!picked) throw new Error(`The portal read version "${detected}" from the zip instead of "${version}".`);
 }
 
+async function writeReleaseNotes(page: Page, notes: string): Promise<void> {
+  const field = await page.waitForSelector('[role="dialog"] textarea', { visible: true, timeout: 30_000 });
+  if (!field) throw new Error("The portal's release notes field did not appear.");
+  if (!notes) return;
+
+  // Entered like keyboard input: the portal ignores text that a script assigns to the field,
+  // which is what Puppeteer's fill() does with longer texts
+  await field.focus();
+  await page.keyboard.sendCharacter(notes);
+  const written = await field.evaluate((element) => (element as HTMLTextAreaElement).value);
+  if (written !== notes) throw new Error("The portal's form did not take the release notes. Nothing was uploaded.");
+}
+
 export async function uploadVersion(
   page: Page,
   asset: PortalAsset,
@@ -155,7 +168,7 @@ export async function uploadVersion(
   await selectVersion(page, version);
   await clickDialogButton(page, "Next");
 
-  await page.locator('[role="dialog"] textarea').fill(releaseNotes);
+  await writeReleaseNotes(page, releaseNotes);
   await clickDialogButton(page, "Upload File");
 
   await waitForUpload(page);
