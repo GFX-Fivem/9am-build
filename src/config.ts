@@ -12,6 +12,21 @@ export interface FrontendConfig {
   buildOutput?: string;
 }
 
+export interface ReleaseZip {
+  /** Shown in the log, e.g. "pro" */
+  label: string;
+  assetId: number;
+  /** Path of the zip the command makes, relative to the script's folder */
+  zip: string;
+}
+
+/** For scripts that package themselves: 9am-build runs their command and uploads its zips. */
+export interface ReleaseConfig {
+  /** Shell command run in the script's folder */
+  command: string;
+  zips: ReleaseZip[];
+}
+
 export interface UploadConfig {
   name: string;
   exclude: string[];
@@ -20,6 +35,7 @@ export interface UploadConfig {
     escrow?: VersionConfig;
     open?: VersionConfig;
   };
+  release?: ReleaseConfig;
 }
 
 const CONFIG_FILENAME = "upload-config.json";
@@ -31,6 +47,20 @@ export async function loadConfig(scriptDir: string): Promise<UploadConfig> {
 
   if (!config.name) {
     throw new Error("Config is missing 'name' field.");
+  }
+
+  if (config.release) {
+    const { command, zips } = config.release;
+    if (!command) throw new Error("'release.command' is missing.");
+    if (!Array.isArray(zips) || zips.length === 0) throw new Error("'release.zips' cannot be empty.");
+    for (const z of zips) {
+      if (!z.label || !z.zip || typeof z.assetId !== "number") {
+        throw new Error("Every 'release.zips' entry needs 'label', 'assetId' and 'zip'.");
+      }
+    }
+    if (new Set(zips.map((z) => z.label)).size !== zips.length) throw new Error("'release.zips' labels must differ.");
+    config.versions = {};
+    return config;
   }
 
   if (!config.versions || (!config.versions.escrow && !config.versions.open)) {

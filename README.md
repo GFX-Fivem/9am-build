@@ -134,6 +134,9 @@ Each FiveM resource needs an `upload-config.json` in its root. This tells 9am-bu
 | `frontend.dir` | Yes* | Frontend directory (e.g. `web`) |
 | `frontend.buildCommand` | No | Build command (default: `bun run build`) |
 | `frontend.buildOutput` | No | Output directory (default: `build`). Use `dist` for Vue/Svelte |
+| `release` | No | For scripts that package themselves. 9am-build runs `release.command` in the script's folder and uploads its zips instead of building any; `versions`, `exclude` and `frontend` are then not used |
+| `release.command` | Yes* | Shell command that makes the zips, e.g. `cd web && npm ci && node scripts/release.mjs --out ../.build/release` |
+| `release.zips` | Yes* | `[{ "label": "pro", "assetId": 123, "zip": ".build/release/pro.zip" }]`: one entry per portal asset |
 | `versions` | Yes | At least one version must be defined |
 | `versions.escrow.assetId` | Yes* | Cfx.re Portal asset ID |
 | `versions.escrow.escrowIgnore` | Yes* | Files to add to `fxmanifest.lua` escrow_ignore block |
